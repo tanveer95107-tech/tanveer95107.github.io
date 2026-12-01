@@ -3,7 +3,8 @@ const cors = require('cors');
 const mongoose = require('mongoose');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
-const { body, validationResult } = require('express-validator');
+const mongoSanitize = require('express-mongo-sanitize');
+const { body, param, validationResult } = require('express-validator');
 require('dotenv').config();
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
@@ -13,16 +14,18 @@ const cloudinary = require('cloudinary').v2;
 const app = express();
 const port = process.env.PORT || 3000;
 
-// ============ SECURITY HEADERS ============
+// ============ SECURITY MIDDLEWARE ============
 app.use(helmet());
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '100kb' }));
+app.use(mongoSanitize());
 
 // ============ CORS ============
+const allowedOrigins = process.env.ALLOWED_ORIGINS
+  ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim())
+  : ['https://tanveer95107-tech.github.io', 'https://tanveer95107.github.io'];
+
 app.use(cors({
-  origin: [
-    'https://tanveer95107-tech.github.io',
-    'https://tanveer95107.github.io'
-  ],
+  origin: allowedOrigins,
   methods: ['GET', 'POST', 'PUT', 'DELETE'],
   credentials: true,
   allowedHeaders: ['Content-Type', 'Authorization']
@@ -31,7 +34,7 @@ app.use(cors({
 // ============ RATE LIMITING ============
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 10,
+  max: 5,
   message: { error: 'Too many login attempts. Try after 15 minutes.' }
 });
 
@@ -42,20 +45,20 @@ const apiLimiter = rateLimit({
 });
 app.use('/api/', apiLimiter);
 
-// ============ CLOUDINARY ============
+// ============ CLOUDINARY & MULTER ============
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
   api_key: process.env.CLOUDINARY_API_KEY,
   api_secret: process.env.CLOUDINARY_API_SECRET
 });
 
-// ============ MULTER (Image upload only) ============
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB
+  limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
-    if (!file.mimetype.startsWith('image/')) {
-      return cb(new Error('Only images are allowed'));
+    const allowed = ['image/jpeg', 'image/png', 'image/webp'];
+    if (!allowed.includes(file.mimetype)) {
+      return cb(new Error('Only JPG, PNG, WEBP allowed'));
     }
     cb(null, true);
   }
@@ -66,12 +69,12 @@ const Product = mongoose.model('Product', new mongoose.Schema({
   name: { type: String, required: true, trim: true, maxlength: 200 },
   brand: { type: String, default: 'Tanu Store', trim: true },
   category: { type: String, required: true, enum: ['men', 'women', 'kids'] },
-  price: { type: Number, required: true, min: 0 },
+  price: { type: Number, required: true, min: 0, max: 1000000 },
   oldPrice: { type: Number, min: 0 },
-  salePrice: { type: Number, default: 0 },
+  salePrice: { type: Number, default: 0, min: 0 },
   onSale: { type: Boolean, default: false },
   saleEnds: { type: Date, default: null },
-  stock: { type: Number, default: 10, min: 0 },
+  stock: { type: Number, default: 10, min: 0, max: 10000 },
   images: [String],
   sizes: [String],
   colors: [String],
@@ -84,11 +87,12 @@ const Order = mongoose.model('Order', new mongoose.Schema({
   address: { type: String, required: true, trim: true, maxlength: 500 },
   items: [{
     productId: { type: mongoose.Schema.Types.ObjectId, ref: 'Product', required: true },
-    name: String,
-    price: Number,
-    quantity: { type: Number, default: 1, min: 1 },
+    name: { type: String, required: true },
+    price: { type: Number, required: true, min: 0 },
+    quantity: { type: Number, default: 1, min: 1, max: 20 },
     size: String
   }],
+  shipping: { type: Number, default: 0, min: 0 },
   totalAmount: { type: Number, required: true, min: 0 },
   status: { type: String, enum: ['Pending', 'Confirmed', 'Shipped', 'Delivered', 'Cancelled'], default: 'Pending' },
   createdAt: { type: Date, default: Date.now }
@@ -110,6 +114,12 @@ const verifyToken = (req, res, next) => {
 };
 
 // ============ ROUTES ============
+
+// Health Check
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', time: new Date().toISOString() });
+});
+
 app.get('/', (req, res) => {
   res.json({ status: 'ok', message: 'Tanu Store API' });
 });
@@ -130,7 +140,7 @@ app.post('/api/admin/login',
       const match = await bcrypt.compare(password, hash);
       if (!match) return res.status(401).json({ error: 'Invalid credentials' });
 
-      const token = jwt.sign({ role: 'admin' }, process.env.JWT_SECRET, { expiresIn: '12h' });
+      const token = jwt.sign({ role: 'admin' }, process.env.JWT_SECRET, { expiresIn: '2h' });
       res.json({ success: true, token });
     } catch (err) {
       res.status(500).json({ error: 'Login failed' });
@@ -138,7 +148,7 @@ app.post('/api/admin/login',
   }
 );
 
-// GET PRODUCTS (with auto-expiry check)
+// GET PRODUCTS (Public)
 app.get('/api/products', async (req, res) => {
   try {
     await Product.updateMany(
@@ -162,11 +172,11 @@ app.get('/api/products', async (req, res) => {
   }
 });
 
-// ADD PRODUCT
+// ADD PRODUCT (Admin)
 app.post('/api/products', verifyToken,
   body('name').isString().trim().isLength({ min: 1, max: 200 }),
   body('category').isIn(['men', 'women', 'kids']),
-  body('price').isFloat({ min: 0 }),
+  body('price').isFloat({ min: 0, max: 1000000 }),
   body('images').isArray({ min: 1 }),
   async (req, res) => {
     const errors = validationResult(req);
@@ -182,35 +192,51 @@ app.post('/api/products', verifyToken,
   }
 );
 
-// UPDATE PRODUCT
-app.put('/api/products/:id', verifyToken, async (req, res) => {
-  try {
-    const updated = await Product.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
-    if (!updated) return res.status(404).json({ error: 'Product not found' });
-    res.json({ message: 'Product updated', product: updated });
-  } catch (err) {
-    res.status(500).json({ error: 'Update failed' });
+// UPDATE PRODUCT (Admin) - whitelisted fields
+app.put('/api/products/:id', verifyToken,
+  param('id').isMongoId(),
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ error: 'Invalid product ID' });
+
+    const allowed = ['name', 'brand', 'category', 'price', 'oldPrice', 'salePrice', 'onSale', 'saleEnds', 'stock', 'images', 'sizes', 'colors', 'status'];
+    const update = {};
+    for (const key of allowed) {
+      if (req.body[key] !== undefined) update[key] = req.body[key];
+    }
+
+    try {
+      const updated = await Product.findByIdAndUpdate(req.params.id, update, { new: true, runValidators: true });
+      if (!updated) return res.status(404).json({ error: 'Product not found' });
+      res.json({ message: 'Product updated', product: updated });
+    } catch (err) {
+      res.status(500).json({ error: 'Update failed' });
+    }
   }
-});
+);
 
-// DELETE PRODUCT
-app.delete('/api/products/:id', verifyToken, async (req, res) => {
-  try {
-    const deleted = await Product.findByIdAndDelete(req.params.id);
-    if (!deleted) return res.status(404).json({ error: 'Product not found' });
-    res.json({ message: 'Product deleted' });
-  } catch (err) {
-    res.status(500).json({ error: 'Delete failed' });
+// DELETE PRODUCT (Admin)
+app.delete('/api/products/:id', verifyToken,
+  param('id').isMongoId(),
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ error: 'Invalid product ID' });
+
+    try {
+      const deleted = await Product.findByIdAndDelete(req.params.id);
+      if (!deleted) return res.status(404).json({ error: 'Product not found' });
+      res.json({ message: 'Product deleted' });
+    } catch (err) {
+      res.status(500).json({ error: 'Delete failed' });
+    }
   }
-});
+);
 
-// ============ BULK SALE ROUTES ============
-
-// Bulk Sale Apply (Admin Only)
+// ============ SALE ROUTES (Must be before /:id routes) ============
 app.post('/api/products/sale', verifyToken, async (req, res) => {
   try {
     const { category, discountPercent, durationDays } = req.body;
-    
+
     if (!discountPercent || discountPercent < 1 || discountPercent > 99) {
       return res.status(400).json({ error: 'Discount 1 se 99 ke darmiyan hona chahiye' });
     }
@@ -235,7 +261,6 @@ app.post('/api/products/sale', verifyToken, async (req, res) => {
   }
 });
 
-// Bulk Sale Remove (Admin Only)
 app.post('/api/products/sale/remove', verifyToken, async (req, res) => {
   try {
     const { category } = req.body;
@@ -246,10 +271,9 @@ app.post('/api/products/sale/remove', verifyToken, async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
-
 // ============ END SALE ROUTES ============
 
-// UPLOAD IMAGE
+// UPLOAD IMAGE (Admin)
 app.post('/api/upload', verifyToken, upload.single('image'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'No image provided' });
@@ -265,12 +289,14 @@ app.post('/api/upload', verifyToken, upload.single('image'), async (req, res) =>
   }
 });
 
-// PLACE ORDER (Server-side price verification)
+// PLACE ORDER (Public) - Strict validation
 app.post('/api/orders',
   body('customerName').isString().trim().isLength({ min: 1, max: 100 }),
   body('phone').isString().trim().isLength({ min: 10, max: 20 }),
   body('address').isString().trim().isLength({ min: 5, max: 500 }),
   body('items').isArray({ min: 1 }),
+  body('items.*.productId').isMongoId(),
+  body('items.*.quantity').isInt({ min: 1, max: 20 }),
   async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) return res.status(400).json({ error: 'Invalid order data' });
@@ -278,17 +304,33 @@ app.post('/api/orders',
     try {
       const { customerName, phone, address, items } = req.body;
 
-      let computedTotal = 0;
+      let subtotal = 0;
       const verifiedItems = [];
 
       for (const item of items) {
         const product = await Product.findById(item.productId);
-        if (!product) return res.status(400).json({ error: `Product not found: ${item.name}` });
+        if (!product) return res.status(400).json({ error: `Product not found` });
         if (product.status !== 'published') return res.status(400).json({ error: `Product unavailable: ${product.name}` });
 
-        const qty = Math.max(1, Math.min(10, item.quantity || 1));
-        const effectivePrice = product.onSale && product.salePrice > 0 ? product.salePrice : product.price;
-        computedTotal += effectivePrice * qty;
+        const qty = Math.max(1, Math.min(20, item.quantity || 1));
+        if (product.stock < qty) {
+          return res.status(400).json({ error: `Not enough stock for ${product.name}. Available: ${product.stock}` });
+        }
+
+        if (item.size && product.sizes && product.sizes.length > 0) {
+          if (!product.sizes.includes(item.size)) {
+            return res.status(400).json({ error: `Size not available for ${product.name}` });
+          }
+        }
+
+        let effectivePrice = product.price;
+        if (product.onSale && product.salePrice > 0) {
+          if (!product.saleEnds || new Date(product.saleEnds) > new Date()) {
+            effectivePrice = product.salePrice;
+          }
+        }
+
+        subtotal += effectivePrice * qty;
 
         verifiedItems.push({
           productId: product._id,
@@ -299,22 +341,37 @@ app.post('/api/orders',
         });
       }
 
+      const shipping = subtotal >= 5000 ? 0 : 250;
+      const finalTotal = subtotal + shipping;
+
       const newOrder = new Order({
         customerName,
         phone,
         address,
         items: verifiedItems,
-        totalAmount: computedTotal
+        shipping: shipping,
+        totalAmount: finalTotal
       });
       await newOrder.save();
-      res.status(201).json({ message: 'Order placed', orderId: newOrder._id, total: computedTotal });
+
+      for (const item of verifiedItems) {
+        await Product.findByIdAndUpdate(item.productId, { $inc: { stock: -item.quantity } });
+      }
+
+      res.status(201).json({
+        message: 'Order placed',
+        orderId: newOrder._id,
+        total: finalTotal,
+        shipping: shipping
+      });
     } catch (err) {
+      console.error('Order error:', err);
       res.status(500).json({ error: 'Order failed' });
     }
   }
 );
 
-// GET ORDERS (admin only)
+// GET ORDERS (Admin)
 app.get('/api/orders', verifyToken, async (req, res) => {
   try {
     const orders = await Order.find().sort({ createdAt: -1 });
@@ -324,42 +381,42 @@ app.get('/api/orders', verifyToken, async (req, res) => {
   }
 });
 
-// ============ NAYA: ORDER STATUS UPDATE ROUTE ============
-app.put('/api/orders/:id', verifyToken, async (req, res) => {
-  try {
-    const { status } = req.body;
-    const validStatuses = ['Pending', 'Confirmed', 'Shipped', 'Delivered', 'Cancelled'];
-    if (!validStatuses.includes(status)) {
-      return res.status(400).json({ error: 'Invalid status' });
+// UPDATE ORDER STATUS (Admin)
+app.put('/api/orders/:id', verifyToken,
+  param('id').isMongoId(),
+  body('status').isIn(['Pending', 'Confirmed', 'Shipped', 'Delivered', 'Cancelled']),
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ error: 'Invalid data' });
+
+    try {
+      const updatedOrder = await Order.findByIdAndUpdate(req.params.id, { status: req.body.status }, { new: true });
+      if (!updatedOrder) return res.status(404).json({ error: 'Order not found' });
+      res.json({ message: 'Order status updated', order: updatedOrder });
+    } catch (err) {
+      res.status(500).json({ error: 'Failed to update order' });
     }
-
-    const updatedOrder = await Order.findByIdAndUpdate(
-      req.params.id,
-      { status },
-      { new: true }
-    );
-
-    if (!updatedOrder) return res.status(404).json({ error: 'Order not found' });
-
-    res.json({ message: 'Order status updated', order: updatedOrder });
-  } catch (err) {
-    res.status(500).json({ error: 'Failed to update order' });
   }
-});
+);
 
-// ============ NAYA: ORDER DELETE ROUTE ============
-app.delete('/api/orders/:id', verifyToken, async (req, res) => {
-  try {
-    const deletedOrder = await Order.findByIdAndDelete(req.params.id);
-    if (!deletedOrder) return res.status(404).json({ error: 'Order not found' });
-    res.json({ message: 'Order deleted successfully' });
-  } catch (err) {
-    res.status(500).json({ error: 'Failed to delete order' });
+// DELETE ORDER (Admin)
+app.delete('/api/orders/:id', verifyToken,
+  param('id').isMongoId(),
+  async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ error: 'Invalid order ID' });
+
+    try {
+      const deletedOrder = await Order.findByIdAndDelete(req.params.id);
+      if (!deletedOrder) return res.status(404).json({ error: 'Order not found' });
+      res.json({ message: 'Order deleted successfully' });
+    } catch (err) {
+      res.status(500).json({ error: 'Failed to delete order' });
+    }
   }
-});
-// ============ END ORDER ROUTES ============
+);
 
-// ============ ERROR HANDLER ============
+// ============ CENTRAL ERROR HANDLER ============
 app.use((err, req, res, next) => {
   console.error(err);
   res.status(500).json({ error: 'Something went wrong' });
